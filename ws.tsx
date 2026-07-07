@@ -12,7 +12,7 @@ import { PluginNative } from "@utils/types";
 import { filters, findAll, fluxStores, search, wreq } from "@webpack";
 import * as Common from "@webpack/common";
 import { Constants, FluxDispatcher, RestAPI, Toasts } from "@webpack/common";
-import { WebpackPatcher } from "Vencord";
+import { WebpackPatcher } from "../../Vencord";
 
 import { DEFAULT_PORT, logger, settings } from ".";
 import { getMcpTools } from "./mcpTools";
