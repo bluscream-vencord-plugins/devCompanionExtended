@@ -4,36 +4,36 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { plugins, startDependenciesRecursive, startPlugin, stopPlugin } from "@api/PluginManager";
 import { Settings } from "@api/Settings";
 import { getIntlMessageFromHash } from "@utils/discord";
 import { runtimeHashMessageKey } from "@utils/intlHash";
+import { sleep } from "@utils/misc";
 import { canonicalizeMatch } from "@utils/patches";
 import { PluginNative } from "@utils/types";
 import { filters, findAll, fluxStores, search, wreq } from "@webpack";
 import * as Common from "@webpack/common";
 import { Constants, FluxDispatcher, RestAPI, showToast } from "@webpack/common";
+import { getFactoryPatchedBy, getFactoryPatchedSource } from "@webpack/patcher";
 
-import { WebpackPatcher } from "../../Vencord";
 import { DEFAULT_PORT, logger, settings } from ".";
 import { getMcpTools } from "./mcpTools";
+import { PATTERNS } from "./patterns";
 
-const { getFactoryPatchedBy, getFactoryPatchedSource } = WebpackPatcher;
 const Native = VencordNative.pluginHelpers.devcompanionExtended as PluginNative<typeof import("./native")>;
 
 export const sockets = new Map<number, WebSocket>();
-type ConnectionState = { socket?: WebSocket; reconnectTimeout?: NodeJS.Timeout; reconnectAttempts: number; };
+type ConnectionState = { socket?: WebSocket; reconnectTimeout?: ReturnType<typeof setTimeout>; reconnectAttempts: number; controller?: AbortController; };
 const connections = new Map<number, ConnectionState>();
-const MAX_RECONNECT_DELAY = 15000;
+/** setTimeout overflows past this and fires immediately. */
+const MAX_TIMEOUT = 2 ** 31 - 1;
 const INITIAL_RECONNECT_DELAY = 500;
-const MAX_SCAN_SPREAD = 20; // upper bound for safety
-let fallbackTimer: NodeJS.Timeout | undefined;
-let dynamicReconnectAttempts = 5;
+const MAX_SCAN_SPREAD = 20;
 let dynamicFallbackSpread = 2;
 const MAX_CODE_LENGTH = 50000;
-const CHUNK_SIZE = 1000;
-const stoppedPorts = new Set<number>();
-let stoppedPortsTimer: NodeJS.Timeout | undefined;
 let warmupStarted = false;
+/** Bumped whenever caches are cleared, so index builds still running from before stop writing into them. */
+let indexGeneration = 0;
 
 type PatchIndexEntry = { moduleId: number; patchedBy: string[]; };
 const patchIndex: {
@@ -53,33 +53,37 @@ async function buildPatchIndex(): Promise<void> {
     if (patchIndex.ready) return;
     if (patchIndex.inFlight) return patchIndex.inFlight;
 
+    const generation = indexGeneration;
     patchIndex.inFlight = (async () => {
         const moduleIds = Object.keys(wreq.m);
         const batchSize = 20;
         let processed = 0;
         debugInfo(`Building patch index for ${moduleIds.length} modules...`);
-        patchIndex.entries = [];
+        const entries: PatchIndexEntry[] = [];
 
         for (let i = 0; i < moduleIds.length; i += batchSize) {
             const batch = moduleIds.slice(i, Math.min(i + batchSize, moduleIds.length));
-            await new Promise(resolve => setTimeout(resolve, 0));
+            await sleep(0);
+            if (generation !== indexGeneration) return;
 
             for (const id of batch) {
                 const patchedBy = getModulePatchedBy(id, true);
                 if (patchedBy.length) {
-                    patchIndex.entries.push({ moduleId: Number(id), patchedBy });
+                    entries.push({ moduleId: Number(id), patchedBy });
                 }
                 processed++;
                 if (processed % 200 === 0) {
                     await new Promise(resolve => requestAnimationFrame(resolve));
+                    if (generation !== indexGeneration) return;
                 }
             }
         }
 
+        patchIndex.entries = entries;
         patchIndex.ready = true;
-        debugInfo(`Patch index ready: ${patchIndex.entries.length} modules`);
+        debugInfo(`Patch index ready: ${entries.length} modules`);
     })().finally(() => {
-        patchIndex.inFlight = null;
+        if (generation === indexGeneration) patchIndex.inFlight = null;
     });
 
     return patchIndex.inFlight;
@@ -94,7 +98,7 @@ function debugInfo(message: string) {
 function getWarmupQueries(): string[] {
     const raw = settings.store.prewarmSearchQueries?.trim();
     if (!raw) return [];
-    const parts = raw.split(/[,\s]+/).map(part => part.trim()).filter(Boolean);
+    const parts = raw.split(PATTERNS.listSeparator).map(part => part.trim()).filter(Boolean);
     const unique = Array.from(new Set(parts));
     return unique.slice(0, 20);
 }
@@ -130,21 +134,6 @@ function startWarmupTasks(source: "ipc" | "ws"): void {
     })();
 }
 
-function scheduleStoppedPortsLog() {
-    if (stoppedPortsTimer) return;
-    stoppedPortsTimer = setTimeout(() => {
-        const ports = Array.from(stoppedPorts).sort((a, b) => a - b);
-        stoppedPorts.clear();
-        stoppedPortsTimer = undefined;
-        logger.info(`Stopped reconnecting on ports: ${ports.join(", ")}`);
-    }, 500);
-}
-
-function recordStoppedPort(port: number) {
-    stoppedPorts.add(port);
-    scheduleStoppedPortsLog();
-}
-
 async function* asyncIterateModules<T>(
     processor: (id: string, code: string) => T | null,
     filter?: (id: string) => boolean
@@ -156,7 +145,7 @@ async function* asyncIterateModules<T>(
     for (let i = 0; i < modules.length; i += batchSize) {
         const batch = modules.slice(i, Math.min(i + batchSize, modules.length));
 
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await sleep(0);
 
         for (const id of batch) {
             if (filter && !filter(id)) continue;
@@ -179,14 +168,12 @@ async function* asyncIterateModules<T>(
 
 class ModuleSearchEngine {
     private static codeCache = new Map<string, { code: string; hash: number; }>();
-    private static searchIndex = new Map<string, { ids: Set<string>; timestamp: number; }>();
     private static literalCache = new Map<string, { timestamp: number; matches: Array<{ id: number; preview: string; occurrences: number; offsets: number[]; snippets: string[]; }>; }>();
     private static tokenIndex = new Map<string, Set<string>>();
     private static tokenIndexReady = false;
     private static tokenIndexInFlight: Promise<void> | null = null;
     private static tokenIndexDisabled = false;
     private static tokenIndexLoggedHit = false;
-    private static readonly INDEX_TTL_MS = 60000;
     private static readonly LITERAL_TTL_MS = 30000;
     private static readonly TOKEN_INDEX_LIMIT = 200000;
     private static readonly TOKEN_MAX_PER_MODULE = 200;
@@ -235,41 +222,12 @@ class ModuleSearchEngine {
             }
         }
 
-        if (!isRegex && searchStr.length > 3) {
-            const key = searchStr.substring(0, 3);
-            const indexed = this.searchIndex.get(key);
-            if (indexed && Date.now() - indexed.timestamp < this.INDEX_TTL_MS) {
-                for (const id of indexed.ids) {
-                    const code = this.getModuleCode(id);
-                    if (isRegex ? pattern.test(code) : code.includes(searchStr)) {
-                        yield { id, code };
-                    }
-                }
-                return;
-            }
-        }
-
-        yield* asyncIterateModules((id, code) => {
-            const matches = isRegex ? pattern.test(code) : code.includes(searchStr);
-            if (matches) {
-                if (!isRegex && searchStr.length > 3) {
-                    const key = searchStr.substring(0, 3);
-                    if (!this.searchIndex.has(key)) {
-                        this.searchIndex.set(key, { ids: new Set(), timestamp: Date.now() });
-                    }
-                    const entry = this.searchIndex.get(key)!;
-                    entry.ids.add(id);
-                    entry.timestamp = Date.now();
-                }
-                return { id, code };
-            }
-            return null;
-        });
+        yield* asyncIterateModules((id, code) => (isRegex ? pattern.test(code) : code.includes(searchStr)) ? { id, code } : null);
     }
 
     static clearCache() {
+        indexGeneration++;
         this.codeCache.clear();
-        this.searchIndex.clear();
         this.patternCache.clear();
         this.literalCache.clear();
         this.tokenIndex.clear();
@@ -352,6 +310,7 @@ class ModuleSearchEngine {
         if (this.tokenIndexReady) return;
         if (this.tokenIndexInFlight) return this.tokenIndexInFlight;
 
+        const generation = indexGeneration;
         this.tokenIndexInFlight = (async () => {
             const moduleIds = Object.keys(wreq.m);
             const batchSize = 10;
@@ -360,7 +319,8 @@ class ModuleSearchEngine {
 
             for (let i = 0; i < moduleIds.length; i += batchSize) {
                 const batch = moduleIds.slice(i, Math.min(i + batchSize, moduleIds.length));
-                await new Promise(resolve => setTimeout(resolve, 0));
+                await sleep(0);
+                if (generation !== indexGeneration) return;
 
                 for (const id of batch) {
                     const code = wreq.m[id].toString();
@@ -376,6 +336,7 @@ class ModuleSearchEngine {
                     processed++;
                     if (processed % 100 === 0) {
                         await new Promise(resolve => requestAnimationFrame(resolve));
+                        if (generation !== indexGeneration) return;
                     }
                 }
             }
@@ -383,7 +344,7 @@ class ModuleSearchEngine {
             this.tokenIndexReady = true;
             debugInfo(`Search index ready: ${processed} modules, ${this.tokenIndex.size} tokens`);
         })().finally(() => {
-            this.tokenIndexInFlight = null;
+            if (generation === indexGeneration) this.tokenIndexInFlight = null;
         });
 
         return this.tokenIndexInFlight;
@@ -502,12 +463,7 @@ interface StringNode {
     value: string;
 }
 
-interface FunctionNode {
-    type: "function";
-    value: string;
-}
-
-type ArgNode = RegexNode | StringNode | FunctionNode;
+type ArgNode = RegexNode | StringNode;
 
 interface SearchRequest {
     findType: string;
@@ -519,14 +475,6 @@ interface FindByPropsRequest {
 }
 
 interface FindByCodeRequest {
-    code: string[];
-}
-
-interface FindStoreRequest {
-    name: string;
-}
-
-interface FindComponentByCodeRequest {
     code: string[];
 }
 
@@ -582,14 +530,6 @@ interface PatchLintRequest {
 interface PluginToggleRequest {
     pluginName: string;
     enabled: boolean;
-}
-
-interface BulkSearchRequest {
-    queries: Array<{
-        name?: string;
-        findType: string;
-        args: ArgNode[];
-    }>;
 }
 
 interface QueryDomRequest {
@@ -649,11 +589,6 @@ interface DispatcherActionsRequest {
     isRegex?: boolean;
 }
 
-interface EventListenerAuditRequest {
-    event?: string;
-    limit?: number;
-}
-
 interface EvaluateCodeRequest {
     code: string;
     async?: boolean;
@@ -691,20 +626,6 @@ interface FindEnumRequest {
     query: string;
     limit?: number;
     includeMembers?: boolean;
-}
-
-interface FindExportValueRequest {
-    moduleId: number;
-    exportName: string;
-}
-
-interface GetPrototypeMethodsRequest {
-    moduleId: number;
-    exportName?: string;
-}
-
-interface CanonicalizeIntlRequest {
-    text: string;
 }
 
 interface ReverseIntlHashRequest {
@@ -778,8 +699,6 @@ interface GetCurrentContextResult {
     guildCount: number;
 }
 
-type MessageHandler = (data: unknown) => unknown | Promise<unknown>;
-
 type MCPRequest = {
     jsonrpc: "2.0";
     id?: number | string;
@@ -801,8 +720,9 @@ type ToolCallResult = {
 
 type FindNode = { type: "string"; value: string; } | { type: "regex"; value: { pattern: string; flags: string; }; };
 
-let mcpIpcActive = false;
-let mcpIpcLoopActive = false;
+/** The running IPC poll loop's generation, null while stopped. */
+let ipcLoopGeneration: number | null = null;
+let ipcLoopCounter = 0;
 
 const resourceStore = new Map<string, { mimeType: string; text: string; createdAt: number; }>();
 const RESOURCE_MAX_AGE_MS = 5 * 60 * 1000;
@@ -955,29 +875,26 @@ function truncatePayloadDepth(payload: unknown, maxDepth?: number | null, depth 
     return next;
 }
 
+/** Read-only tools whose results may be cached: "*" for every action, otherwise the allowed actions. */
+const CACHEABLE_TOOLS: Record<string, "*" | string[]> = {
+    module: "*",
+    search: "*",
+    intl: "*",
+    patch: "*",
+    testPatch: "*",
+    component: ["find"],
+    store: ["find", "list", "methods"],
+    flux: ["events", "types"],
+    discord: ["snowflake", "endpoints", "common", "stores", "enum"],
+    plugin: ["patches"]
+};
+
 function isCacheableTool(name: string, args?: unknown): boolean {
-    if ([
-        "reloadDiscord",
-        "evaluateCode",
-        "batch_tools",
-        "analytics"
-    ].includes(name)) {
-        return false;
-    }
-
-    const params = (args && typeof args === "object") ? (args as Record<string, unknown>) : {};
-    const action = typeof params.action === "string" ? params.action : undefined;
-
-    if (name === "dom") return action !== "modify";
-    if (name === "flux") return action !== "dispatch";
-    if (name === "discord") return action !== "api";
-    if (name === "store") return action !== "call" && action !== "diff";
-    if (name === "plugin") {
-        if (action === "toggle") return false;
-        if (action === "settings" && "values" in params) return false;
-        return true;
-    }
-    return true;
+    const allowed = CACHEABLE_TOOLS[name];
+    if (!allowed) return false;
+    if (allowed === "*") return true;
+    const action = args && typeof args === "object" ? (args as Record<string, unknown>).action : undefined;
+    return typeof action === "string" && allowed.includes(action);
 }
 
 function shouldCacheResult(value: unknown): boolean {
@@ -1216,18 +1133,19 @@ function batchToolsStream(args: Record<string, unknown>): ToolCallResult {
 
         const timeoutMs = Math.max(500, Math.min(request.timeoutMs ?? defaultTimeoutMs, 120000));
         try {
+            let timer: ReturnType<typeof setTimeout> | undefined;
             const result = await Promise.race([
                 callMcpTool(tool, (request.arguments ?? {}) as Record<string, unknown>),
-                new Promise<ToolCallResult>((_, reject) =>
-                    setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs)
-                ),
-            ]);
+                new Promise<ToolCallResult>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
+                }),
+            ]).finally(() => clearTimeout(timer));
             results.push({ id: request.id, tool, ok: !result.isError, result });
             if (result.isError) summary.failed += 1;
             else summary.ok += 1;
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            const timedOut = /Timed out/.test(message);
+            const timedOut = PATTERNS.batchTimedOut.test(message);
             results.push({ id: request.id, tool, ok: false, error: message, timedOut });
             summary.failed += 1;
             if (timedOut) summary.timedOut += 1;
@@ -1683,7 +1601,7 @@ async function computeToolResult(name: string, args: Record<string, unknown>): P
         case "testPatch":
             return handleTestPatch(args);
         case "reloadDiscord":
-            return handleReload();
+            return handleReload(args);
         case "evaluateCode":
             return handleEvaluateCode(args);
         case "read_resource":
@@ -1732,27 +1650,10 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
     }
 }
 
-const MCP_TOOL_HANDLERS: Record<string, MessageHandler> = {
-    module: data => callMcpTool("module", data as Record<string, unknown>),
-    store: data => callMcpTool("store", data as Record<string, unknown>),
-    intl: data => callMcpTool("intl", data as Record<string, unknown>),
-    flux: data => callMcpTool("flux", data as Record<string, unknown>),
-    patch: data => callMcpTool("patch", data as Record<string, unknown>),
-    dom: data => callMcpTool("dom", data as Record<string, unknown>),
-    discord: data => callMcpTool("discord", data as Record<string, unknown>),
-    plugin: data => callMcpTool("plugin", data as Record<string, unknown>),
-    component: data => callMcpTool("component", data as Record<string, unknown>),
-    search: data => callMcpTool("search", data as Record<string, unknown>),
-    trace: data => callMcpTool("trace", data as Record<string, unknown>),
-    intercept: data => callMcpTool("intercept", data as Record<string, unknown>),
-    analytics: data => callMcpTool("analytics", data as Record<string, unknown>),
-    evaluateCode: data => callMcpTool("evaluateCode", data as Record<string, unknown>),
-    read_resource: data => callMcpTool("read_resource", data as Record<string, unknown>),
-    reloadDiscord: data => callMcpTool("reloadDiscord", data as Record<string, unknown>),
-    waitForIpc: data => callMcpTool("waitForIpc", data as Record<string, unknown>),
-    testPatch: data => callMcpTool("testPatch", data as Record<string, unknown>),
-    batch_tools: data => callMcpTool("batch_tools", data as Record<string, unknown>)
-};
+const MCP_TOOL_NAMES = [
+    "module", "store", "intl", "flux", "patch", "dom", "discord", "plugin", "component", "search",
+    "trace", "intercept", "analytics", "evaluateCode", "read_resource", "reloadDiscord", "testPatch", "batch_tools"
+];
 
 async function handleMcpRequest(request: MCPRequest): Promise<MCPResponse> {
     switch (request.method) {
@@ -1769,7 +1670,7 @@ async function handleMcpRequest(request: MCPRequest): Promise<MCPResponse> {
         case "notifications/initialized":
             return { jsonrpc: "2.0", id: request.id ?? null, result: {} };
         case "tools/list":
-            return { jsonrpc: "2.0", id: request.id ?? null, result: { tools: getMcpTools(Object.keys(MCP_TOOL_HANDLERS)) } };
+            return { jsonrpc: "2.0", id: request.id ?? null, result: { tools: getMcpTools(MCP_TOOL_NAMES) } };
         case "tools/call": {
             const params = request.params as { name: string; arguments?: Record<string, unknown>; };
             const toolResult = await callMcpTool(params.name, params.arguments ?? {});
@@ -1785,7 +1686,7 @@ async function handleMcpRequest(request: MCPRequest): Promise<MCPResponse> {
 }
 
 export function startMcpIpcBridge() {
-    if (mcpIpcActive) return;
+    if (ipcLoopGeneration !== null) return;
     if (settings.store.prebuildSearchIndex) {
         void ModuleSearchEngine.ensureTokenIndex();
     }
@@ -1793,22 +1694,22 @@ export function startMcpIpcBridge() {
         void buildPatchIndex();
     }
     startWarmupTasks("ipc");
-    if (!Native?.getNextRequest || !Native?.sendResponse) return;
-    mcpIpcLoopActive = true;
+    const generation = ipcLoopGeneration = ++ipcLoopCounter;
     const poll = async () => {
-        while (mcpIpcLoopActive) {
+        while (ipcLoopGeneration === generation) {
             let next: { id: number; request: MCPRequest; } | null = null;
             try {
                 next = await Native.getNextRequest();
             } catch (error) {
                 logger.warn(`IPC MCP polling failed: ${String(error)}`);
-                await new Promise(resolve => setTimeout(resolve, 100));
+                await sleep(100);
                 continue;
             }
             if (!next) {
-                await new Promise(resolve => setTimeout(resolve, 25));
+                await sleep(25);
                 continue;
             }
+            if (ipcLoopGeneration !== generation) return;
 
             const startTime = performance.now();
             const { request } = next;
@@ -1819,7 +1720,7 @@ export function startMcpIpcBridge() {
                 const params = request.params as { name?: string; arguments?: Record<string, unknown>; } | undefined;
                 toolName = params?.name;
                 toolArgs = params?.arguments;
-                if (toolName) logger.info(`MCP tool called: ${toolName} (ipc)`);
+                if (toolName) debugInfo(`MCP tool called: ${toolName} (ipc)`);
             }
 
             let response: MCPResponse;
@@ -1855,27 +1756,20 @@ export function startMcpIpcBridge() {
     };
 
     void poll();
-    mcpIpcActive = true;
 }
 
 export function stopMcpIpcBridge() {
-    if (!mcpIpcActive) return;
-    mcpIpcLoopActive = false;
-    mcpIpcActive = false;
+    ipcLoopGeneration = null;
     warmupStarted = false;
 }
 
 export function stopWs() {
-    if (fallbackTimer) {
-        clearTimeout(fallbackTimer);
-        fallbackTimer = undefined;
-    }
     for (const state of connections.values()) {
-        if (state.reconnectTimeout) {
-            clearTimeout(state.reconnectTimeout);
-            state.reconnectTimeout = undefined;
-        }
+        clearTimeout(state.reconnectTimeout);
+        state.reconnectTimeout = undefined;
         state.reconnectAttempts = 0;
+        state.controller?.abort();
+        state.controller = undefined;
         state.socket?.close(1000, "Plugin Stopped");
         state.socket = undefined;
     }
@@ -1892,6 +1786,21 @@ export function stopWs() {
     toolResponseInFlight.clear();
     stopTrace();
     clearIntercepts();
+    stopAnalytics("plugin stopped");
+    analyticsState.events = [];
+    analyticsState.cachedTargets = null;
+    for (const watcher of storeWatchers.values()) watcher.remove();
+    storeWatchers.clear();
+    traceState.events = [];
+    evalSession.vars = {};
+    resourceStore.clear();
+    storeSnapshots.clear();
+    storeCache.data = null;
+    storeCache.timestamp = 0;
+    patchedModulesCache.clear();
+    patchedModulesInFlight.clear();
+    componentNameCache.clear();
+    performanceMetrics.length = 0;
     warmupStarted = false;
 }
 
@@ -1951,17 +1860,13 @@ function extractModule(id: PropertyKey, patched = true): string {
     return code;
 }
 
-/**
- * Normalizes module source to a consistent function form and adds a sourceURL
- * comment so the module appears in DevTools sources. Ported from devCompanion.dev.
- */
+/** Turns method-shorthand factories (`123(e,t,r){...}`) into `function(e,t,r){...}`; arrows and functions stay as they are. */
 function normalizeModuleSource(id: PropertyKey): string {
     const moduleText = wreq.m[id].toString();
-    // Some modules stringify as `123(e,t,r){...}` — normalize to `function(e,t,r){...}`
-    const normalized = moduleText.startsWith("function")
-        ? moduleText
-        : "function" + moduleText.substring(moduleText.indexOf("("));
-    return `// Webpack Module ${String(id)}\n0,${normalized}\n//# sourceURL=WebpackModule${String(id)}`;
+    const normalized = PATTERNS.methodShorthandFactory.test(moduleText)
+        ? "function" + moduleText.substring(moduleText.indexOf("("))
+        : moduleText;
+    return `0,${normalized}`;
 }
 
 function getModulePatchedBy(id: PropertyKey, usePatched = true): string[] {
@@ -1989,18 +1894,13 @@ async function findModuleIdAsync(code: string): Promise<number | { multiple: num
     return { multiple: matches, count: matches.length };
 }
 
-function findModuleIdFast(code: string): number | null {
-    const codeSnippet = code.substring(0, Math.min(code.length, 100));
-    const moduleIds = Object.keys(wreq.m);
-
-    for (const id of moduleIds) {
-        const moduleCode = wreq.m[id]?.toString();
-        if (moduleCode && moduleCode.includes(codeSnippet)) {
-            return Number(id);
-        }
-    }
-
-    return null;
+/** A find result's module id: numbers are already ids, exports are looked up, and only functions fall back to a source search. */
+async function moduleIdOf(value: unknown): Promise<number | { multiple: number[]; count: number; }> {
+    if (typeof value === "number") return value;
+    const direct = resolveModuleIdFromValue(value);
+    if (direct !== null) return direct;
+    if (typeof value !== "function") return { multiple: [], count: 0 };
+    return findModuleIdAsync(value.toString());
 }
 
 function parseRegex(pattern: string, flags: string): RegExp {
@@ -2027,7 +1927,6 @@ function parseRegexArg(arg: string | { pattern: string; flags: string; }): strin
 function resolvePluginName(input?: string): string {
     const raw = input?.trim();
     if (!raw) return "";
-    const plugins = Vencord.Plugins.plugins as Record<string, unknown>;
     if (plugins[raw]) return raw;
     const lower = raw.toLowerCase();
     const match = Object.keys(plugins).find(name => name.toLowerCase() === lower);
@@ -2035,7 +1934,7 @@ function resolvePluginName(input?: string): string {
 }
 
 function togglePlugin(pluginName: string): void {
-    const plugin = Vencord.Plugins.plugins[pluginName];
+    const plugin = plugins[pluginName];
     if (!plugin) {
         throw new Error(`Plugin "${pluginName}" not found`);
     }
@@ -2044,15 +1943,13 @@ function togglePlugin(pluginName: string): void {
     const wasEnabled = pluginSettings.enabled ?? false;
 
     if (!wasEnabled) {
-        const { restartNeeded: depsNeedRestart, failures } = Vencord.Plugins.startDependenciesRecursive(plugin);
+        const { restartNeeded: depsNeedRestart, failures } = startDependenciesRecursive(plugin);
         if (failures.length) {
             throw new Error(`Failed to start dependencies: ${failures.join(", ")}`);
         }
         if (depsNeedRestart) {
-            // A dependency has patches — enable the setting but don't start yet; reload required.
             pluginSettings.enabled = true;
-            showToast({ text: "Dependency needs a reload to apply patches", duration: 5000, position: "top" });
-            return;
+            throw new Error("A dependency needs a reload to apply patches.");
         }
     }
 
@@ -2067,8 +1964,8 @@ function togglePlugin(pluginName: string): void {
     }
 
     const result = wasEnabled
-        ? Vencord.Plugins.stopPlugin(plugin)
-        : Vencord.Plugins.startPlugin(plugin);
+        ? stopPlugin(plugin)
+        : startPlugin(plugin);
 
     if (!result) {
         pluginSettings.enabled = false;
@@ -2086,10 +1983,6 @@ async function handleSearch(requestData: unknown) {
         if (arg.type === "regex") {
             // Wrap in canonicalizeMatch so patterns match against minified Discord code correctly
             return canonicalizeMatch(parseRegex(arg.value.pattern, arg.value.flags));
-        }
-        if (arg.type === "function") {
-            // Support function nodes from VS Code companion (remote eval — runs in browser sandbox)
-            return (0, eval)(arg.value);
         }
         return arg.value;
     });
@@ -2110,7 +2003,7 @@ async function handleSearch(requestData: unknown) {
             results = findAll(filters.componentByCode(...(parsedArgs as Array<string | RegExp>)));
             break;
         case "findModuleId":
-            results = Object.keys(search(parsedArgs[0] as string | RegExp)).map(id => wreq.m[id]);
+            results = Object.keys(search(parsedArgs[0] as string | RegExp)).map(Number);
             break;
         default:
             logger.error(`Unknown find type: ${findType}`);
@@ -2135,8 +2028,7 @@ async function handleSearch(requestData: unknown) {
         const moduleIds: number[] = [];
 
         for (const result of uniqueResults.slice(0, 10)) {
-            const code = (result as { toString(): string; }).toString();
-            const id = await findModuleIdAsync(code);
+            const id = await moduleIdOf(result);
             if (typeof id === "number") {
                 moduleIds.push(id);
             }
@@ -2152,8 +2044,7 @@ async function handleSearch(requestData: unknown) {
         };
     }
 
-    const foundCode = (uniqueResults[0] as { toString(): string; }).toString();
-    const moduleId = await findModuleIdAsync(foundCode);
+    const moduleId = await moduleIdOf(uniqueResults[0]);
 
     if (typeof moduleId !== "number") {
         logger.warn(`Multiple module IDs found: ${moduleId.count} (${time}ms)`);
@@ -2197,12 +2088,6 @@ function handleDiff(requestData: unknown) {
         original: extractModule(moduleId, false),
         patched: extractModule(moduleId, true),
         patchedBy: getModulePatchedBy(moduleId, true)
-    };
-}
-
-function handleList() {
-    return {
-        modules: Object.keys(wreq.m)
     };
 }
 
@@ -2525,7 +2410,7 @@ function handleTogglePlugin(requestData: unknown) {
     if (!resolved) {
         throw new Error("plugin name is required");
     }
-    const plugin = Vencord.Plugins.plugins[resolved];
+    const plugin = plugins[resolved];
 
     if (!plugin) {
         throw new Error(`Plugin "${resolved}" not found`);
@@ -2593,10 +2478,6 @@ async function handleGetStores(requestData?: unknown) {
         registerStore(name, typeof moduleId === "number" ? moduleId : undefined, "fluxStores");
     }
 
-    for (const value of Object.values(Common)) {
-        maybeRegisterStore(value, (value as any)?.__moduleId ?? (value as any)?._moduleId, "common");
-    }
-
     const startTime = performance.now();
     for (const [id, mod] of Object.entries(wreq.c ?? {})) {
         if (performance.now() - startTime > 2500) break;
@@ -2632,75 +2513,6 @@ async function handleGetStores(requestData?: unknown) {
     return { cached: false, ...filtered };
 }
 
-async function handleBulkSearchAsync(requestData: unknown) {
-    const { queries } = requestData as BulkSearchRequest;
-    const results: Array<{ query: string; moduleId: number | null; found: boolean; error?: string; }> = [];
-    let found = 0, failed = 0;
-
-    for (let i = 0; i < queries.length; i += CHUNK_SIZE) {
-        const chunk = queries.slice(i, i + CHUNK_SIZE);
-
-        await new Promise<void>(resolve => {
-            requestAnimationFrame(async () => {
-                for (const query of chunk) {
-                    try {
-                        const { findType, args: queryArgs } = query;
-                        const parsedArgs = (Array.isArray(queryArgs) ? queryArgs as ArgNode[] : [] as ArgNode[]).map(arg => {
-                            if (arg.type === "regex") {
-                                // Wrap in canonicalizeMatch so patterns match against minified Discord code correctly
-                                return canonicalizeMatch(parseRegex(arg.value.pattern, arg.value.flags));
-                            }
-                            if (arg.type === "function") {
-                                // Support function nodes from VS Code companion
-                                return (0, eval)(arg.value);
-                            }
-                            return arg.value;
-                        });
-
-                        let moduleResults: unknown[];
-                        switch (findType) {
-                            case "findByProps":
-                                moduleResults = findAll(filters.byProps(...(parsedArgs as string[])));
-                                break;
-                            case "findByCode":
-                                moduleResults = findAll(filters.byCode(...(parsedArgs as Array<string | RegExp>)));
-                                break;
-                            case "findStore":
-                                moduleResults = findAll(filters.byStoreName(parsedArgs[0] as string));
-                                break;
-                            case "findComponentByCode":
-                                moduleResults = findAll(filters.componentByCode(...(parsedArgs as Array<string | RegExp>)));
-                                break;
-                            case "findModuleId":
-                                moduleResults = Object.keys(search(parsedArgs[0] as string | RegExp)).map(id => wreq.m[id]);
-                                break;
-                            default:
-                                throw new Error(`Unknown find type: ${findType}`);
-                        }
-
-                        const unique = [...new Set(moduleResults)];
-                        if (unique.length === 1) {
-                            const foundCode = (unique[0] as { toString(): string; }).toString();
-                            const moduleId = findModuleIdFast(foundCode);
-                            results.push({ query: query.name || query.findType, moduleId, found: true });
-                            found++;
-                        } else {
-                            results.push({ query: query.name || query.findType, moduleId: null, found: false, error: `Found ${unique.length} results` });
-                            failed++;
-                        }
-                    } catch (err) {
-                        results.push({ query: query.name || query.findType, moduleId: null, found: false, error: err instanceof Error ? err.message : String(err) });
-                        failed++;
-                    }
-                }
-                resolve();
-            });
-        });
-    }
-
-    return { results, found, failed };
-}
-
 function handleAnalyzeModule(requestData: unknown) {
     const { moduleId } = requestData as { moduleId: PropertyKey; };
     const code = extractModule(moduleId, false);
@@ -2724,19 +2536,19 @@ function handleAnalyzeModule(requestData: unknown) {
     const functions: string[] = [];
     const classes: string[] = [];
 
-    const exportMatches = code.matchAll(/exports?\.([a-zA-Z_$][a-zA-Z0-9_$]*)/g);
+    const exportMatches = code.matchAll(PATTERNS.exportName);
     let count = 0;
     for (const match of exportMatches) {
         if (!exports.includes(match[1]) && count++ < 50) exports.push(match[1]);
     }
 
-    const funcMatches = code.matchAll(/function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g);
+    const funcMatches = code.matchAll(PATTERNS.functionName);
     count = 0;
     for (const match of funcMatches) {
         if (count++ < 30) functions.push(match[1]);
     }
 
-    const classMatches = code.matchAll(/class\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g);
+    const classMatches = code.matchAll(PATTERNS.className);
     count = 0;
     for (const match of classMatches) {
         if (count++ < 20) classes.push(match[1]);
@@ -2744,7 +2556,7 @@ function handleAnalyzeModule(requestData: unknown) {
 
     const hasReactComponents = code.includes("React");
     const hasFluxStore = code.includes("Store") && code.includes("Dispatcher");
-    const imports = (code.match(/require\(['"](.*?)['"]\)/g) || []).slice(0, 20);
+    const imports = (code.match(PATTERNS.requireCall) || []).slice(0, 20);
 
     return {
         moduleId,
@@ -2915,7 +2727,7 @@ async function handleSearchByPatternAsync(requestData: unknown) {
 
 function handleGetPluginList(requestData: unknown) {
     const { filter, showPatches } = (requestData ?? {}) as { filter?: string; showPatches?: boolean; };
-    const plugins: Array<{
+    const list: Array<{
         name: string;
         enabled: boolean;
         description: string;
@@ -2924,9 +2736,9 @@ function handleGetPluginList(requestData: unknown) {
     }> = [];
 
     const filterLower = filter?.toLowerCase().trim();
-    for (const [name, plugin] of Object.entries(Vencord.Plugins.plugins)) {
+    for (const [name, plugin] of Object.entries(plugins)) {
         if (filterLower && !name.toLowerCase().includes(filterLower)) continue;
-        const patches = (plugin as { patches?: Array<{ find: unknown; replacement?: unknown; }>; }).patches ?? [];
+        const patches = plugin.patches ?? [];
         const entry: {
             name: string;
             enabled: boolean;
@@ -2936,7 +2748,7 @@ function handleGetPluginList(requestData: unknown) {
         } = {
             name,
             enabled: Settings.plugins[name]?.enabled ?? false,
-            description: (plugin as { description?: string; }).description || "",
+            description: plugin.description || "",
             patches: patches.length
         };
 
@@ -2947,13 +2759,13 @@ function handleGetPluginList(requestData: unknown) {
             }));
         }
 
-        plugins.push(entry);
+        list.push(entry);
     }
 
     return {
-        total: plugins.length,
-        enabled: plugins.filter(p => p.enabled).length,
-        plugins
+        total: list.length,
+        enabled: list.filter(p => p.enabled).length,
+        plugins: list
     };
 }
 
@@ -2963,7 +2775,7 @@ function handleGetPluginInfo(requestData: unknown) {
     if (!resolved) {
         throw new Error("plugin name is required");
     }
-    const plugin = Vencord.Plugins.plugins[resolved];
+    const plugin = plugins[resolved];
     if (!plugin) {
         throw new Error(`Plugin "${resolved}" not found`);
     }
@@ -2995,8 +2807,8 @@ function handleGetModuleRelationships(requestData: unknown) {
         };
     }
 
-    const imports = (code.match(/require\(['"](.*?)['"]\)/g) || []).slice(0, 30).map(m => m.match(/require\(['"](.*?)['"]\)/)?.[1] || "");
-    const exports = (code.match(/exports?\.([a-zA-Z_$][a-zA-Z0-9_$]*)/g) || []).slice(0, 30).map(m => m.match(/exports?\.([a-zA-Z_$][a-zA-Z0-9_$]*)/)?.[1] || "");
+    const imports = Array.from(code.matchAll(PATTERNS.requireCall), m => m[1]).slice(0, 30);
+    const exports = Array.from(code.matchAll(PATTERNS.exportName), m => m[1]).slice(0, 30);
 
     const usedBy: number[] = [];
     const searchPattern = `(${String(moduleId)})`;
@@ -3207,54 +3019,13 @@ async function handleModuleContextSearch(requestData: SearchContextRequest) {
     return handleSearchContext(requestData);
 }
 
-async function handleFindReactComponentsAsync(requestData: unknown) {
-    const { pattern, offset = 0, limit = 50 } = requestData as { pattern: string; offset?: number; limit?: number; };
-    const components: Array<{
-        name: string;
-        moduleId: number;
-        patched: boolean;
-    }> = [];
-    let totalFound = 0;
-    const targetCount = Math.max(0, offset) + Math.max(1, limit);
-
-    const reactIndicators = ["React", ".Component", ".PureComponent", ".memo", "createElement", "jsx"];
-    const componentNameRegex = /(?:function|const|class|let|var)\s+([A-Z][a-zA-Z0-9_]*)/g;
-
-    for await (const { id, code } of ModuleSearchEngine.searchPattern(pattern)) {
-        const hasReact = reactIndicators.some(indicator => code.includes(indicator));
-        if (!hasReact) continue;
-
-        const matches = Array.from(code.matchAll(componentNameRegex));
-        if (matches.length > 0) {
-            const componentName = matches[0][1];
-            totalFound++;
-            if (totalFound > offset && components.length < limit) {
-                components.push({
-                    name: componentName,
-                    moduleId: Number(id),
-                    patched: getModulePatchedBy(id, true).length > 0
-                });
-            }
-            if (totalFound >= targetCount) break;
-        }
-    }
-
-    return {
-        components,
-        totalFound,
-        offset,
-        limit,
-        hasMore: totalFound >= targetCount
-    };
-}
-
 function handleGetPluginPatches(requestData: unknown) {
     const { pluginName, pluginId, name } = requestData as { pluginName?: string; pluginId?: string; name?: string; };
     const resolved = resolvePluginName(pluginName ?? pluginId ?? name);
     if (!resolved) {
         throw new Error("plugin name is required");
     }
-    const plugin = Vencord.Plugins.plugins[resolved];
+    const plugin = plugins[resolved];
 
     if (!plugin) {
         throw new Error(`Plugin "${resolved}" not found`);
@@ -3319,66 +3090,6 @@ function handleDebugWebpack() {
     };
 }
 
-async function handleModuleStats() {
-    const modules = Object.keys(wreq.m);
-    let totalSize = 0;
-    let largestModule = { id: 0, size: 0 };
-    let smallestModule = { id: 0, size: Infinity };
-    let processed = 0;
-
-    for await (const result of asyncIterateModules((id, code) => {
-        const size = code.length;
-        totalSize += size;
-        processed++;
-
-        if (size > largestModule.size) {
-            largestModule = { id: Number(id), size };
-        }
-        if (size < smallestModule.size && size > 0) {
-            smallestModule = { id: Number(id), size };
-        }
-
-        return null;
-    })) { }
-
-    return {
-        totalSize,
-        averageSize: processed > 0 ? totalSize / processed : 0,
-        largestModule,
-        smallestModule: smallestModule.size === Infinity ? { id: 0, size: 0 } : smallestModule,
-        totalModules: modules.length,
-        processedModules: processed
-    };
-}
-
-function handleTraceFunctionCalls(requestData: unknown) {
-    const { moduleId } = requestData as { moduleId: number; };
-    const code = extractModule(moduleId, false);
-
-    const functions: string[] = [];
-    const classes: string[] = [];
-    const exports: string[] = [];
-
-    const funcMatches = code.matchAll(/function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g);
-    for (const match of funcMatches) {
-        functions.push(match[1]);
-    }
-
-    const classMatches = code.matchAll(/class\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g);
-    for (const match of classMatches) {
-        classes.push(match[1]);
-    }
-
-    const exportMatches = code.matchAll(/exports?\.([a-zA-Z_$][a-zA-Z0-9_$]*)/g);
-    for (const match of exportMatches) {
-        if (!exports.includes(match[1])) exports.push(match[1]);
-    }
-
-    const totalCalls = (code.match(/\w+\s*\(/g) || []).length;
-
-    return { functions, classes, exports, totalCalls };
-}
-
 function handleMemoryUsage() {
     const memInfo = (window.performance as { memory?: { usedJSHeapSize?: number; totalJSHeapSize?: number; jsHeapSizeLimit?: number; }; }).memory;
 
@@ -3387,47 +3098,6 @@ function handleMemoryUsage() {
         heapTotal: memInfo?.totalJSHeapSize || 0,
         external: memInfo?.jsHeapSizeLimit || 0,
         cacheSize: moduleCache.size
-    };
-}
-
-async function handleFindUnusedModulesAsync() {
-    const startTime = performance.now();
-    const usageMap = new Map<string, Set<string>>();
-    const allModules = Object.keys(wreq.m);
-
-    let processed = 0;
-    for await (const result of asyncIterateModules((id, code) => {
-        processed++;
-
-        const requiredModules = code.match(/\((\d+)\)/g);
-        if (requiredModules) {
-            for (const match of requiredModules) {
-                const requiredId = match.slice(1, -1);
-                if (!usageMap.has(requiredId)) {
-                    usageMap.set(requiredId, new Set());
-                }
-                usageMap.get(requiredId)!.add(id);
-            }
-        }
-
-        if (processed % 100 === 0 && performance.now() - startTime > 5000) {
-            return null;
-        }
-
-        return null;
-    })) { }
-
-    const unused: number[] = [];
-    for (const moduleId of allModules.slice(0, Math.min(1000, allModules.length))) {
-        if (!usageMap.has(moduleId) && unused.length < 50) {
-            unused.push(Number(moduleId));
-        }
-    }
-
-    return {
-        unused,
-        totalChecked: processed,
-        timeMs: Math.round(performance.now() - startTime)
     };
 }
 
@@ -3461,97 +3131,11 @@ function logToolResult(options: {
     }
     totalMetricRequests++;
 
-    const resultText = options.error ? String(options.error) : JSON.stringify(options.responseData ?? {});
-    const notFound = /"found"\s*:\s*false|"matchCount"\s*:\s*0|No module found|No match\b|No results\b/i.test(resultText);
-    const status = options.error ? "FAIL" : notFound ? "MISS" : "PASS";
-    const sizeBytes = resultText.length;
-    const sizeStr = sizeBytes > 1024 ? `${(sizeBytes / 1024).toFixed(1)}KB` : `${sizeBytes}B`;
-    const reqArgs = (options.requestData && typeof options.requestData === "object") ? (options.requestData as Record<string, unknown>) : {};
-    const firstArg = Object.values(reqArgs)[0];
-    let context = "-";
-    if (Array.isArray(firstArg)) {
-        const tools = firstArg
-            .map(item => (item && typeof item === "object") ? (item as Record<string, unknown>).tool : item)
-            .filter(Boolean)
-            .slice(0, 3)
-            .map(String);
-        context = tools.length ? tools.join(", ") : `${firstArg.length} items`;
-    } else if (firstArg != null) {
-        context = String(firstArg).slice(0, 40);
-    }
-    const msg = `${status} | ${options.type.padEnd(20)} | ${duration.padStart(8)}ms | ${sizeStr.padStart(7)} | ${context}`;
+    if (options.error) logger.error(`FAIL | ${options.type} | ${duration}ms`);
+    else debugInfo(`PASS | ${options.type} | ${duration}ms`);
 
-    if (options.error) logger.error(msg);
-    else if (notFound) logger.warn(msg);
-    else logger.info(msg);
-
-    if (!options.error && time > 100 && !expectedSlowTools.has(options.type)) {
+    if (settings.store.debugMode && !options.error && time > 100 && !expectedSlowTools.has(options.type)) {
         logger.warn(`${options.type} was slow: ${duration}ms`);
-    }
-}
-
-function handleCreateCustomPatch(requestData: unknown) {
-    const { moduleId, find, replace, predicate } = requestData as {
-        moduleId?: number;
-        find: string;
-        replace: string;
-        predicate?: string;
-    };
-
-    try {
-        if (moduleId && !wreq.m[moduleId]) {
-            return { error: `Module ${moduleId} not found` };
-        }
-
-        const patch = {
-            find: find.substring(0, 100),
-            replacement: {
-                match: find,
-                replace,
-                predicate: predicate || undefined
-            }
-        };
-
-        return {
-            patch,
-            valid: true,
-            willMatch: moduleId ? wreq.m[moduleId].toString().includes(find) : "unknown"
-        };
-    } catch (err) {
-        return { error: String(err) };
-    }
-}
-
-function handleTestCustomPatch(requestData: unknown) {
-    const { moduleId, find, replace } = requestData as {
-        moduleId: number;
-        find: string;
-        replace: string;
-    };
-
-    try {
-        const original = extractModule(moduleId, false);
-        if (!original.includes(find)) {
-            return {
-                success: false,
-                error: "Pattern not found in module",
-                original: original.substring(0, 500)
-            };
-        }
-
-        const patched = original.replace(find, replace);
-        const diff = {
-            before: original.substring(Math.max(0, original.indexOf(find) - 100), original.indexOf(find) + find.length + 100),
-            after: patched.substring(Math.max(0, patched.indexOf(replace) - 100), patched.indexOf(replace) + replace.length + 100)
-        };
-
-        return {
-            success: true,
-            diff,
-            occurrences: (original.match(new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || []).length
-        };
-    } catch (err) {
-        return { success: false, error: String(err) };
     }
 }
 
@@ -3612,7 +3196,7 @@ function handleAnalyzePatchOverlap(requestData: unknown) {
         }> = [];
 
         for (const plugin of patchedBy) {
-            const pluginPatches = (Vencord.Plugins.plugins[plugin] as any)?.patches || [];
+            const pluginPatches = plugins[plugin]?.patches || [];
             let changeCount = 0;
 
             for (const patch of pluginPatches) {
@@ -3657,9 +3241,28 @@ function handlePatchOverlapByFind(requestData: unknown) {
     return handleAnalyzePatchOverlap({ moduleId: Number(keys[0]) });
 }
 
+function stopAnalytics(reason: string) {
+    if (analyticsState.active) {
+        for (const entry of analyticsState.targets) {
+            if (entry.original.trackWithMetadata) {
+                entry.target.trackWithMetadata = entry.original.trackWithMetadata;
+            }
+            if (entry.original.track) {
+                entry.target.track = entry.original.track;
+            }
+        }
+    }
+    analyticsState.active = false;
+    analyticsState.targets = [];
+    analyticsState.matchCount = 0;
+    analyticsState.stopOnMatch = false;
+    analyticsState.stopAfter = null;
+    analyticsState.lastStopReason = reason;
+}
+
 function handleAnalytics(requestData: unknown) {
     const {
-        action = "start",
+        action = "status",
         filter,
         isRegex = false,
         limit = 50,
@@ -3736,22 +3339,7 @@ function handleAnalytics(requestData: unknown) {
     }
 
     if (action === "stop") {
-        if (analyticsState.active && analyticsState.targets.length > 0) {
-            for (const entry of analyticsState.targets) {
-                if (entry.original.trackWithMetadata) {
-                    entry.target.trackWithMetadata = entry.original.trackWithMetadata;
-                }
-                if (entry.original.track) {
-                    entry.target.track = entry.original.track;
-                }
-            }
-        }
-        analyticsState.active = false;
-        analyticsState.targets = [];
-        analyticsState.matchCount = 0;
-        analyticsState.stopOnMatch = false;
-        analyticsState.stopAfter = null;
-        analyticsState.lastStopReason = "manual";
+        stopAnalytics("manual");
         return { stopped: true };
     }
 
@@ -3841,24 +3429,12 @@ function handleAnalytics(requestData: unknown) {
                     analyticsState.events.push(finalEntry);
                     if (analyticsState.events.length > max) analyticsState.events.shift();
                     if (analyticsState.stopOnMatch || (typeof analyticsState.stopAfter === "number" && analyticsState.matchCount >= analyticsState.stopAfter)) {
-                        const reason = analyticsState.stopOnMatch ? "stopOnMatch" : "stopAfter";
-                        for (const entry of analyticsState.targets) {
-                            if (entry.original.trackWithMetadata) {
-                                entry.target.trackWithMetadata = entry.original.trackWithMetadata;
-                            }
-                            if (entry.original.track) {
-                                entry.target.track = entry.original.track;
-                            }
-                        }
-                        analyticsState.active = false;
-                        analyticsState.targets = [];
-                        analyticsState.matchCount = 0;
-                        analyticsState.stopOnMatch = false;
-                        analyticsState.stopAfter = null;
-                        analyticsState.lastStopReason = reason;
+                        stopAnalytics(analyticsState.stopOnMatch ? "stopOnMatch" : "stopAfter");
                     }
                 }
-            } catch { }
+            } catch (error) {
+                debugInfo(`Analytics capture failed: ${String(error)}`);
+            }
         };
 
         for (const entry of targets) {
@@ -4049,7 +3625,7 @@ function parsePotentialRegex(query: string, isRegex: boolean): { regex: RegExp |
 }
 
 function escapeRegex(value: string): string {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return value.replace(PATTERNS.regexSpecialChars, "\\$&");
 }
 
 function parseRegexString(arg: string): FindNode {
@@ -4142,12 +3718,7 @@ function buildResourceResponse(data: unknown, mimeType = "application/json", pre
 }
 
 function getErrorHint(message: string): string | null {
-    if (/required/.test(message)) return "Check required fields in the request.";
-    if (/Expected exactly 1 match/.test(message)) return "Refine the find pattern or run patch.unique first.";
-    if (/had no effect/.test(message)) return "Match did not apply; check pattern and preview context.";
-    if (/Pattern not found/.test(message)) return "Find string did not exist in the target module.";
-    if (/timed out|timeout/i.test(message)) return "Retry after Discord finishes loading.";
-    return null;
+    return PATTERNS.errorHints.find(([pattern]) => pattern.test(message))?.[1] ?? null;
 }
 
 function buildErrorResponse(message: string, where?: string): ToolCallResult {
@@ -4454,14 +4025,8 @@ function handleGetStoreMethods(requestData: unknown) {
 }
 
 async function resolveModuleId(mod: unknown): Promise<number | null> {
-    try {
-        const code = (mod as { toString?: () => string; })?.toString?.();
-        if (!code) return null;
-        const moduleId = await findModuleIdAsync(code);
-        return typeof moduleId === "number" ? moduleId : null;
-    } catch {
-        return null;
-    }
+    const moduleId = await moduleIdOf(mod);
+    return typeof moduleId === "number" ? moduleId : null;
 }
 
 function getModuleKeySample(mod: Record<string, unknown>, maxKeys = 20) {
@@ -4507,26 +4072,6 @@ async function handleFindByCode(requestData: unknown) {
     }
     const { keys, sample } = getModuleKeySample(mod ?? {});
     return { found: true, moduleId, type: typeof mod, keys, sample };
-}
-
-async function handleFindComponentByCode(requestData: unknown) {
-    const { code } = requestData as FindComponentByCodeRequest;
-    if (!code?.length) {
-        throw new Error("code is required");
-    }
-    const results = findAll(filters.componentByCode(...code));
-    if (!results.length) {
-        return { found: false, message: "No component found with that code" };
-    }
-    const comp = results[0] as any;
-    const moduleId = await resolveModuleId(comp);
-    return {
-        found: true,
-        moduleId,
-        type: typeof comp,
-        displayName: comp.displayName ?? comp.name ?? "Anonymous",
-        sourcePreview: typeof comp === "function" ? comp.toString().slice(0, 5000) : null
-    };
 }
 
 function handleFindAll(requestData: unknown) {
@@ -4700,51 +4245,6 @@ function handleDispatcherActions(requestData: unknown) {
     return { actions, total: actions.length };
 }
 
-function handleEventListenerAudit(requestData: unknown) {
-    const { event, limit = 20 } = requestData as EventListenerAuditRequest;
-    const listeners: Array<{ moduleId: number; eventGuess?: string; matchCount: number; preview: string; offsets?: number[]; snippets?: string[]; }> = [];
-    const searchPattern = event
-        ? new RegExp(`addEventListener\\s*\\(\\s*['"]${event.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`, "gi")
-        : /addEventListener\s*\(\s*['"]([A-Za-z0-9_-]+)['"]/gi;
-
-    for (const id in wreq.m) {
-        if (listeners.length >= limit) break;
-        const code = ModuleSearchEngine.getModuleCode(id);
-        const matches = Array.from(code.matchAll(searchPattern));
-        if (matches.length) {
-            const eventGuess = matches[0]?.[1] || event;
-            const offsets = matches.map(m => m.index ?? 0).slice(0, 3);
-            const snippets = sliceSnippets(code, matches as unknown as RegExpMatchArray[], 3, 80);
-            listeners.push({
-                moduleId: Number(id),
-                eventGuess,
-                matchCount: matches.length,
-                preview: code.substring(0, 140).replace(/\s+/g, " "),
-                offsets,
-                snippets
-            });
-        }
-    }
-
-    return { listeners, total: listeners.length };
-}
-
-/**
- * MCP JavaScript Evaluation Handler
- *
- * KNOWN ISSUE: Console logging methods (console.log, console.error, console.warn)
- * fail with "Cannot read properties of undefined (reading 'length')" error from
- * KRe (file:///VencordRenderer:302:373). This occurs despite fixes to
- * handleSearch functions (lines 2061, 2622) that addressed similar .length issues.
- *
- * WORKAROUND: Use expression: true for JavaScript evaluation instead of console logging.
- *
- * FIXED ISSUES:
- * - Line 2061: Added Array.isArray() check for args in handleSearch
- * - Line 2622: Added Array.isArray() check for queryArgs in handleBulkSearchAsync
- *
- * STATUS: Core functionality works, console logging still fails.
- */
 async function handleEvaluateCode(requestData: unknown) {
     const { code, async: asyncMode = false, expression = false, timeoutMs = 8000, maxOutputChars = 20000 } = requestData as EvaluateCodeRequest;
     if (!code?.trim()) {
@@ -4784,11 +4284,12 @@ async function handleEvaluateCode(requestData: unknown) {
             return result;
         };
         const isPromise = Boolean(result && typeof (result as { then?: unknown; }).then === "function");
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const resolved = shouldTimeout && isPromise
             ? await Promise.race([
                 resolveResult(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error(`evaluateCode timed out after ${timeoutMs}ms`)), timeoutMs))
-            ])
+                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`evaluateCode timed out after ${timeoutMs}ms`)), timeoutMs); })
+            ]).finally(() => clearTimeout(timer))
             : await resolveResult();
         const serialized = safeSerialize(resolved);
         const maxChars = Math.max(100, Math.min(200000, Number(maxOutputChars ?? 20000)));
@@ -4803,41 +4304,15 @@ async function handleEvaluateCode(requestData: unknown) {
         return { result: serialized };
     } catch (err) {
         const stack = err instanceof Error ? err.stack ?? "" : String(err);
-        const match = stack.match(/<anonymous>:(\d+):(\d+)/) ?? stack.match(/eval at .*?:(\d+):(\d+)/);
-        const line = match ? Number(match[1]) : null;
-        const column = match ? Number(match[2]) : null;
-
-        // Check for the known console logging .length undefined issue
-        const isLengthError = err instanceof Error &&
-            (err.message.includes("Cannot read properties of undefined (reading 'length')") ||
-             err.message.includes("Cannot read properties of undefined"));
-
-        const errorResponse: any = {
+        const match = stack.match(PATTERNS.evalStackAnonymous) ?? stack.match(PATTERNS.evalStackEvalAt);
+        return {
             error: {
                 message: err instanceof Error ? err.message : String(err),
-                line,
-                column,
+                line: match ? Number(match[1]) : null,
+                column: match ? Number(match[2]) : null,
                 stack
             }
         };
-
-        // Add documentation note for the known .length undefined issue
-        if (isLengthError) {
-            errorResponse.error.documentation = {
-                issue: "MCP JavaScript Evaluation Console Logging Issue",
-                description: "Console methods (console.log, console.error, console.warn) fail with .length undefined error",
-                workaround: "Use expression: true for JavaScript evaluation instead of console logging",
-                fixes_applied: [
-                    "Line 2061: Array.isArray() check for args in handleSearch",
-                    "Line 2622: Array.isArray() check for queryArgs in handleBulkSearchAsync"
-                ],
-                status: "Core functionality works, console logging still fails despite fixes",
-                source_location: "KRe (file:///VencordRenderer:302:373)",
-                note: "This is a known issue documented in the code. Do not investigate further - use expression: true mode."
-            };
-        }
-
-        return errorResponse;
     }
 }
 
@@ -5197,7 +4672,8 @@ function handleTrace(requestData: TraceRequest) {
 
 function resolveInterceptTarget(moduleId: number, exportName?: string, path?: string) {
     const mod = wreq.c[moduleId];
-    const exports = mod?.exports ?? wreq(moduleId);
+    if (!mod) throw new Error(`Module ${moduleId} is not loaded`);
+    const { exports } = mod;
     let target: any = exportName ? (exports as any)?.[exportName] : (exports as any)?.default ?? exports;
     let parent: any = null;
     let key: string | null = null;
@@ -5493,7 +4969,7 @@ async function handleWaitForReady(requestData?: unknown) {
             return { ready: true, waitedMs: Date.now() - start };
         }
 
-        await new Promise(resolve => setTimeout(resolve, interval));
+        await sleep(interval);
     }
 
     return { ready: false, waitedMs: Date.now() - start, timeoutMs: timeout };
@@ -5512,7 +4988,7 @@ async function handleWaitForIpc(requestData?: unknown) {
     let attempts = 0;
 
     if (warmup) {
-        await new Promise(resolve => setTimeout(resolve, warmup));
+        await sleep(warmup);
     }
 
     while (Date.now() - start < timeout) {
@@ -5526,8 +5002,10 @@ async function handleWaitForIpc(requestData?: unknown) {
                     waitedMs: Date.now() - start
                 };
             }
-        } catch { }
-        await new Promise(resolve => setTimeout(resolve, interval));
+        } catch (error) {
+            debugInfo(`IPC readiness check failed: ${String(error)}`);
+        }
+        await sleep(interval);
     }
 
     return {
@@ -5624,7 +5102,7 @@ async function handleFindEnum(requestData: unknown) {
                 }
             }
             if (!declMatch && code.includes(nameQuery)) {
-                const loaded = wreq.c[id]?.exports ?? wreq(id);
+                const loaded = wreq.c[id]?.exports;
                 const candidate = (loaded as any)?.[nameQuery];
                 if (candidate && typeof candidate === "object") {
                     results.push({
@@ -5661,7 +5139,7 @@ async function handleFindEnum(requestData: unknown) {
                 const members = extractEnumMembers(match[2]);
                 let resolvedMembers = members;
                 if (!resolvedMembers.length) {
-                    const loaded = wreq.c[id]?.exports ?? wreq(id);
+                    const loaded = wreq.c[id]?.exports;
                     const exported = (loaded as any)?.[match[1]];
                     if (exported && typeof exported === "object") {
                         resolvedMembers = Object.keys(exported).slice(0, 200);
@@ -5733,59 +5211,6 @@ async function handleFindEnum(requestData: unknown) {
     return { matches: results, totalFound: results.length };
 }
 
-function handleFindExportValue(requestData: unknown) {
-    const { moduleId, exportName } = requestData as FindExportValueRequest;
-    if (!exportName?.trim()) {
-        throw new Error("exportName is required");
-    }
-    const exports = wreq.c[moduleId]?.exports;
-    if (!exports) {
-        throw new Error(`Module ${moduleId} is not loaded`);
-    }
-    const value = exports?.[exportName];
-    if (value === undefined) {
-        throw new Error(`Export not found: ${exportName}`);
-    }
-    return {
-        moduleId,
-        exportName,
-        type: typeof value,
-        value: safeSerialize(value)
-    };
-}
-
-function handleGetPrototypeMethods(requestData: unknown) {
-    const { moduleId, exportName } = requestData as GetPrototypeMethodsRequest;
-    const exports = wreq.c[moduleId]?.exports ?? wreq(moduleId);
-    const target = exportName ? exports?.[exportName] : (exports?.default ?? exports);
-    if (!target?.prototype) {
-        throw new Error("Target has no prototype");
-    }
-    const methods = Object.getOwnPropertyNames(target.prototype).filter(m => m !== "constructor");
-    return {
-        moduleId,
-        exportName: exportName || (exports?.default ? "default" : "module"),
-        methods
-    };
-}
-
-function handleCanonicalizeIntl(requestData: unknown) {
-    const { text } = requestData as CanonicalizeIntlRequest;
-    if (!text?.trim()) {
-        throw new Error("text is required");
-    }
-    const matches = Array.from(text.matchAll(/#{intl::([\w$+/]*)(?:::(\w+))?}/g)).map(m => {
-        const key = m[1];
-        const modifier = m[2];
-        const hashed = modifier === "raw" ? key : runtimeHashMessageKey(key);
-        return { key, modifier: modifier || null, hashed };
-    });
-    return {
-        canonical: canonicalizeMatch(text),
-        matches
-    };
-}
-
 function handleIntlHash(requestData: unknown) {
     const { key } = requestData as { key: string; };
     if (!key?.trim()) {
@@ -5839,7 +5264,7 @@ function handleSearchIntlInModule(requestData: unknown) {
     const { moduleId } = requestData as SearchIntlInModuleRequest;
     const code = extractModule(moduleId, true);
     const seen = new Map<string, { key: string; modifier?: string; hashed: string; }>();
-    const matches = code.matchAll(/#{intl::([\w$+/]*)(?:::(\w+))?}/g);
+    const matches = code.matchAll(PATTERNS.intlPlaceholder);
     for (const match of matches) {
         const key = match[1];
         const modifier = match[2];
@@ -5861,7 +5286,7 @@ function handlePluginSettings(requestData: unknown) {
     if (!resolved) {
         throw new Error("plugin name is required");
     }
-    const plugin = Vencord.Plugins.plugins[resolved];
+    const plugin = plugins[resolved];
     if (!plugin) {
         throw new Error(`Plugin "${resolved}" not found`);
     }
@@ -6137,7 +5562,7 @@ function handleGetComponentTree(requestData: unknown) {
     const el = document.querySelector(selector);
     if (!el) return { found: false, selector, error: "No element matches selector" };
 
-    const fiberKey = Object.keys(el).find(k => k.startsWith("__reactFiber$"));
+    const fiberKey = Object.keys(el).find(k => k.startsWith(PATTERNS.reactFiberPrefix));
     if (!fiberKey) {
         return { found: true, selector, hasFiber: false, components: [] };
     }
@@ -6289,7 +5714,7 @@ function handleGetComponentTreeDetailed(requestData: unknown) {
     const el = document.querySelector(selector);
     if (!el) return { found: false, selector, error: "No element matches selector" };
 
-    const fiberKey = Object.keys(el).find(k => k.startsWith("__reactFiber$"));
+    const fiberKey = Object.keys(el).find(k => k.startsWith(PATTERNS.reactFiberPrefix));
     if (!fiberKey) {
         return { found: true, selector, hasFiber: false, tree: null };
     }
@@ -6445,10 +5870,6 @@ function handleFindTextNodes(requestData: unknown) {
     return { matches, totalFound };
 }
 
-const requestLimiterPerPort = new Map<number, Map<string, number>>();
-const REQUEST_LIMIT_TIME = 100;
-const MAX_REQUESTS_PER_TYPE = 3;
-
 function handlePerformanceMetrics() {
     if (performanceMetrics.length === 0) {
         return {
@@ -6487,39 +5908,13 @@ function handlePerformanceMetrics() {
 }
 
 export function initWs(isManual = false) {
-    if (fallbackTimer) {
-        clearTimeout(fallbackTimer);
-        fallbackTimer = undefined;
-    }
-
-    // Pull settings-driven values
-    dynamicReconnectAttempts = Math.max(1, Math.min(20, settings.store.maxReconnectAttempts || 5));
-    dynamicFallbackSpread = Math.max(0, Math.min(MAX_SCAN_SPREAD, settings.store.scanSpread || 2));
+    dynamicFallbackSpread = Math.max(0, Math.min(MAX_SCAN_SPREAD, settings.store.scanSpread ?? 2));
     if (settings.store.prebuildSearchIndex) {
         void ModuleSearchEngine.ensureTokenIndex();
     }
     startWarmupTasks("ws");
 
-    const { ports, hasUserInput } = getPortPlan();
-    const attempted = new Set<number>();
-
-    ports.forEach(port => {
-        attempted.add(port);
-        ensureConnection(port, isManual);
-    });
-
-    // Only auto-scan when the user has not provided ports.
-    if (!hasUserInput) {
-        fallbackTimer = setTimeout(() => {
-            const anyOpen = Array.from(sockets.values()).some(sock => sock.readyState === WebSocket.OPEN);
-            if (anyOpen) return;
-            const fallbackPorts = generateFallbackPorts().filter(p => !attempted.has(p));
-            fallbackPorts.forEach(p => {
-                attempted.add(p);
-                ensureConnection(p, false);
-            });
-        }, 2000);
-    }
+    for (const port of getPortPlan()) ensureConnection(port, isManual);
 }
 
 function generateFallbackPorts(): number[] {
@@ -6533,20 +5928,20 @@ function generateFallbackPorts(): number[] {
     return ports;
 }
 
-function getPortPlan(): { ports: number[]; hasUserInput: boolean; } {
+function getPortPlan(): number[] {
     const raw = settings.store.ports?.trim();
     if (!raw || raw === `${DEFAULT_PORT}`) {
-        return { ports: generateFallbackPorts(), hasUserInput: false };
+        return generateFallbackPorts();
     }
-    const parts = raw.split(/[,\s]+/).filter(Boolean);
+    const parts = raw.split(PATTERNS.listSeparator).filter(Boolean);
     const parsed: number[] = [];
 
     for (const part of parts) {
-        if (part.includes("-")) {
-            const [startStr, endStr] = part.split("-");
+        if (part.includes(PATTERNS.portRangeSeparator)) {
+            const [startStr, endStr] = part.split(PATTERNS.portRangeSeparator);
             const start = Number(startStr);
             const end = Number(endStr);
-            if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end > 0 && start <= 65535 && end <= 65535) {
+            if (Number.isInteger(start) && Number.isInteger(end) && start > 0 && end > 0 && start <= 65535 && end <= 65535) {
                 const low = Math.min(start, end);
                 const high = Math.max(start, end);
                 for (let p = low; p <= high && parsed.length < 50; p++) {
@@ -6555,17 +5950,14 @@ function getPortPlan(): { ports: number[]; hasUserInput: boolean; } {
             }
         } else {
             const num = Number(part);
-            if (Number.isFinite(num) && num > 0 && num < 65536) {
+            if (Number.isInteger(num) && num > 0 && num < 65536) {
                 parsed.push(num);
             }
         }
     }
 
     const unique = Array.from(new Set(parsed));
-    return {
-        ports: unique.length > 0 ? unique : generateFallbackPorts(),
-        hasUserInput: unique.length > 0
-    };
+    return unique.length > 0 ? unique : generateFallbackPorts();
 }
 
 function getState(port: number): ConnectionState {
@@ -6584,23 +5976,16 @@ function ensureConnection(port: number, isManual: boolean) {
         state.reconnectTimeout = undefined;
     }
 
-    if (state.socket && state.socket.readyState === WebSocket.OPEN) {
-        return;
-    }
-
-    if (state.reconnectAttempts >= dynamicReconnectAttempts) {
-        if (isManual) {
-            const msg = `Stopped reconnecting on port ${port} after ${state.reconnectAttempts} attempts`;
-            logger.warn(msg);
-            showToast({ text: msg, variant: "critical", position: "top" });
-        } else {
-            recordStoppedPort(port);
-        }
+    if (state.socket && (state.socket.readyState === WebSocket.OPEN || state.socket.readyState === WebSocket.CONNECTING)) {
         return;
     }
 
     try {
-        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        const ws = new WebSocket(`${PATTERNS.wsHost}${port}`);
+        const controller = new AbortController();
+        const { signal } = controller;
+        state.controller?.abort();
+        state.controller = controller;
         state.socket = ws;
         sockets.set(port, ws);
         let hasConnected = false;
@@ -6612,35 +5997,34 @@ function ensureConnection(port: number, isManual: boolean) {
             if (settings.store.notifyOnConnect || isManual) {
                 showToast({ text: `Dev Companion connected (port ${port})`, variant: "success", position: "top" });
             }
-        });
+        }, { signal });
 
         ws.addEventListener("error", () => {
             if (!hasConnected && isManual) {
                 logger.error("Failed to connect to MCP server on port " + port);
             }
-        });
+        }, { signal });
 
         ws.addEventListener("close", () => {
+            if (connections.get(port) !== state || state.socket !== ws) return;
             sockets.delete(port);
             state.socket = undefined;
-            const delay = Math.min(INITIAL_RECONNECT_DELAY * (1 << state.reconnectAttempts), MAX_RECONNECT_DELAY);
+            const delay = Math.min(INITIAL_RECONNECT_DELAY * 2 ** state.reconnectAttempts, MAX_TIMEOUT);
             state.reconnectAttempts++;
-            if (state.reconnectAttempts < dynamicReconnectAttempts) {
-                state.reconnectTimeout = setTimeout(() => ensureConnection(port, false), delay);
-            } else {
-                recordStoppedPort(port);
-            }
-        });
+            state.reconnectTimeout = setTimeout(() => ensureConnection(port, false), delay);
+        }, { signal });
 
         ws.addEventListener("message", async e => {
             const startTime = performance.now();
-            let data: WSMessage;
+            let parsed: unknown;
 
             try {
-                data = JSON.parse(e.data);
+                parsed = JSON.parse(e.data);
             } catch {
                 return;
             }
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+            const data = parsed as WSMessage;
 
             const { type, data: requestData, nonce } = data;
             if (type !== "tool_call") {
@@ -6659,33 +6043,7 @@ function ensureConnection(port: number, isManual: boolean) {
                 return;
             }
 
-            // Per-port rate limiting
-            const limiter = requestLimiterPerPort.get(port) || new Map<string, number>();
-            requestLimiterPerPort.set(port, limiter);
-
-            const now = Date.now();
-            const lastRequest = limiter.get(toolName) || 0;
-            if (now - lastRequest < REQUEST_LIMIT_TIME) {
-                let recentCount = 0;
-                for (const t of limiter.values()) {
-                    if (now - t < REQUEST_LIMIT_TIME) recentCount++;
-                }
-                if (recentCount > MAX_REQUESTS_PER_TYPE) {
-                    logger.warn(`Rate limit hit for ${type}, delaying request`);
-                    await new Promise(resolve => setTimeout(resolve, REQUEST_LIMIT_TIME));
-                }
-            }
-            limiter.set(toolName, now);
-
-            if (limiter.size > 100) {
-                const toDelete: string[] = [];
-                for (const [key, t] of limiter.entries()) {
-                    if (now - t > 5000) toDelete.push(key);
-                }
-                toDelete.forEach(k => limiter.delete(k));
-            }
-
-            logger.info(`MCP tool called: ${toolName} (port ${port})`);
+            debugInfo(`MCP tool called: ${toolName} (port ${port})`);
 
             function reply(error?: string, responseData?: unknown) {
                 const response = {
@@ -6694,7 +6052,7 @@ function ensureConnection(port: number, isManual: boolean) {
                     ...(error ? { error } : { data: responseData })
                 };
 
-                ws.send(JSON.stringify(response));
+                if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(response));
                 logToolResult({
                     type: toolName,
                     requestData: toolArgs,
@@ -6712,7 +6070,7 @@ function ensureConnection(port: number, isManual: boolean) {
             } catch (error) {
                 reply(error instanceof Error ? error.message : String(error));
             }
-        });
+        }, { signal });
     } catch (error) {
         logger.error("Failed to create WebSocket: " + String(error));
 
@@ -6840,8 +6198,8 @@ function trimPreviewText(value: string, maxLength = 160) {
     return value.slice(0, Math.max(0, maxLength - 3)) + "...";
 }
 
-const SENSITIVE_KEY_REGEX = /token|authorization|cookie|password|pass|email|phone|secret/i;
-const TOKEN_VALUE_REGEX = /[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}/g;
+const SENSITIVE_KEY_REGEX = PATTERNS.sensitiveKey;
+const TOKEN_VALUE_REGEX = PATTERNS.tokenValue;
 
 function filterFields(value: unknown, fields?: string[] | null): unknown {
     if (!fields || fields.length === 0) return value;
